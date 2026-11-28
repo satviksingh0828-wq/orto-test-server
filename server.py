@@ -10,6 +10,9 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.request
+import urllib.error
+from importlib.metadata import version
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -23,6 +26,9 @@ VIDEO_ID = re.compile(r"[A-Za-z0-9_-]{11}")
 WORK = threading.BoundedSemaphore(1)
 RATE_LOCK = threading.Lock()
 REQUESTS = deque()
+CACHE = {}
+CACHE_LOCK = threading.Lock()
+REVISION = '2'
 
 class ApiError(Exception):
     def __init__(self, status, code, message):
@@ -68,9 +74,27 @@ def run(args, seconds, stage, cwd=None):
             p.communicate()
             raise ApiError(504, "TIMEOUT", stage + " timed out.") from None
         if p.returncode:
-            message = err.decode(errors="replace").lower()
-            if stage != "Audio conversion" and any(x in message for x in ("sign in", "403", "bot", "429")):
-                raise ApiError(502, "UPSTREAM_BLOCKED", "YouTube refused the server request.")
+            raw = err.decode(errors="replace")
+            message = raw.lower()
+            # Log only a bounded diagnostic, never credentials or media URLs.
+            cleaned = re.sub(r"https?://[^\s]+", "[url]", raw)
+            cleaned = re.sub(r"(?i)(token|cookie|authorization|api[_-]?key)\s*[:=]\s*[^\s,]+", r"\1=[redacted]", cleaned)
+            print(json.dumps({"stage": stage, "exit": p.returncode, "diagnostic": cleaned[-1200:]}), file=sys.stderr, flush=True)
+            if stage == "YouTube request":
+                if "confirm you" in message and "bot" in message:
+                    raise ApiError(502, "YOUTUBE_BOT_CHECK", "YouTube requires a bot verification for this server.")
+                if "429" in message or "too many requests" in message:
+                    raise ApiError(503, "YOUTUBE_RATE_LIMIT", "YouTube is rate limiting requests.")
+                if "403" in message or "forbidden" in message:
+                    raise ApiError(502, "YOUTUBE_FORBIDDEN", "YouTube refused access to the requested media.")
+                if "sign in" in message or "login required" in message:
+                    raise ApiError(422, "YOUTUBE_AUTH_REQUIRED", "The video requires YouTube authentication.")
+                if any(x in message for x in ("private video", "video unavailable", "not available", "age-restricted", "drm protected")):
+                    raise ApiError(422, "VIDEO_UNAVAILABLE", "Video is unavailable for authorized extraction.")
+                if "challenge" in message or "javascript runtime" in message or "nsig" in message:
+                    raise ApiError(502, "EXTRACTOR_CHALLENGE", "YouTube extraction challenge failed.")
+                if any(x in message for x in ("timed out", "temporary failure", "connection reset", "network is unreachable", "name resolution")):
+                    raise ApiError(503, "UPSTREAM_NETWORK", "Temporary upstream connection failure.")
             raise ApiError(502, "PROCESS_FAILED", stage + " failed.")
         return out
 
@@ -78,9 +102,9 @@ def ytdlp(vid, *args, seconds, cwd=None):
     return run([sys.executable, "-m", "yt_dlp", "--ignore-config", "--no-cache-dir",
                 "--no-playlist", "--no-warnings", "--no-progress", "--socket-timeout", "12",
                 "--retries", "1", "--fragment-retries", "1", "--extractor-retries", "1",
-                "--js-runtimes", "node", *args, "--", canonical(vid)], seconds, "YouTube request", cwd)
+                "--js-runtimes", "node:"+shutil.which("node"), *args, "--", canonical(vid)], seconds, "YouTube request", cwd)
 
-def metadata(vid):
+def extract_metadata(vid):
     raw = ytdlp(vid, "--skip-download", "--dump-single-json", seconds=45)
     try:
         d = json.loads(raw)
@@ -94,9 +118,50 @@ def metadata(vid):
                 "channel": str(d.get("channel") or d.get("uploader") or "")[:200],
                 "duration_seconds": duration, "thumbnail": "https://i.ytimg.com/vi/" + vid + "/hqdefault.jpg",
                 "convertible": duration <= MAX_DURATION, "max_duration_seconds": MAX_DURATION,
+                "metadata_source": "extractor", "extraction_status": "available",
                 "qualities_kbps": list(QUALITIES), "estimated_bytes": {str(q): duration*q*125 for q in QUALITIES}}
     except (TypeError, ValueError, AttributeError):
         raise ApiError(502, "INVALID_METADATA", "Video metadata unavailable.") from None
+
+def oembed_metadata(vid, failure):
+    url = "https://www.youtube.com/oembed?" + "url=" + quote(canonical(vid), safe="") + "&format=json"
+    try:
+        req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": "OrtoMetadata/2"})
+        with urllib.request.urlopen(req, timeout=8) as response:
+            d = json.loads(response.read(32768))
+        if not isinstance(d.get("title"), str):
+            raise ValueError()
+        return {"video_id": vid, "url": canonical(vid), "title": d["title"][:300],
+                "channel": str(d.get("author_name", ""))[:200],
+                "duration_seconds": None, "thumbnail": "https://i.ytimg.com/vi/" + vid + "/hqdefault.jpg",
+                "convertible": None, "max_duration_seconds": MAX_DURATION,
+                "qualities_kbps": list(QUALITIES), "estimated_bytes": None,
+                "metadata_source": "youtube_oembed", "extraction_status": "unverified",
+                "extraction_error": {"code": failure.code, "message": failure.message}}
+    except Exception:
+        raise failure from None
+
+def metadata(vid, allow_partial=False):
+    now = time.monotonic()
+    with CACHE_LOCK:
+        item = CACHE.get(vid)
+        if item and item[0] > now and (allow_partial or item[1]["metadata_source"] == "extractor"):
+            return item[1]
+    try:
+        result = extract_metadata(vid)
+    except ApiError as e:
+        if not allow_partial:
+            raise
+        result = oembed_metadata(vid, e)
+    ttl = 600 if result["metadata_source"] == "extractor" else 60
+    with CACHE_LOCK:
+        for k in list(CACHE):
+            if CACHE[k][0] <= now:
+                CACHE.pop(k, None)
+        if len(CACHE) >= 128:
+            CACHE.pop(next(iter(CACHE)))
+        CACHE[vid] = (now + ttl, result)
+    return result
 
 def authorize(header):
     return len(header) <= 512 and hmac.compare_digest(header.encode(), KEY)
@@ -135,7 +200,7 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(e.status, {"error": {"code": e.code, "message": e.message}})
     def do_GET(self):
         if self.path == "/health":
-            self.reply(200, {"ok": True})
+            self.reply(200, {"ok": True, "revision": REVISION})
         else:
             self.reply(404, {"error": {"code": "NOT_FOUND", "message": "Not found."}})
     def do_POST(self):
@@ -166,7 +231,7 @@ class Handler(BaseHTTPRequestHandler):
             locked = WORK.acquire(blocking=False)
             if not locked:
                 raise ApiError(429, "BUSY", "Server is busy. Retry later.")
-            info = metadata(vid)
+            info = metadata(vid, allow_partial=not convert)
             if not convert:
                 return self.reply(200, info)
             if not info["convertible"]:
@@ -227,6 +292,13 @@ if __name__ == "__main__":
     for tool in ("ffmpeg", "node"):
         if not shutil.which(tool):
             sys.exit("Required executable missing: "+tool)
+    try:
+        versions = {"yt-dlp": version("yt-dlp"), "yt-dlp-ejs": version("yt-dlp-ejs"),
+                    "node": subprocess.check_output(["node", "--version"], text=True, timeout=5).strip(),
+                    "ffmpeg": subprocess.check_output(["ffmpeg", "-version"], text=True, timeout=5).splitlines()[0]}
+        print(json.dumps({"runtime": versions, "revision": REVISION}), flush=True)
+    except Exception:
+        sys.exit("Runtime verification failed.")
     port = int(os.environ.get("PORT", "10000"))
     host = os.environ.get("HOST", "0.0.0.0")
     print("Listening on port", port, flush=True)
