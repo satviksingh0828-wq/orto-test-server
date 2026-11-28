@@ -1,4 +1,5 @@
 import hmac
+import math
 import json
 import os
 import re
@@ -28,7 +29,10 @@ RATE_LOCK = threading.Lock()
 REQUESTS = deque()
 CACHE = {}
 CACHE_LOCK = threading.Lock()
-REVISION = '2'
+REVISION = '3'
+BLOCK_UNTIL = 0.0
+BLOCK_ERROR = None
+MEDIA_FORMATS = 'mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,mp3,wav,flac,ogg,aac'
 
 class ApiError(Exception):
     def __init__(self, status, code, message):
@@ -142,14 +146,20 @@ def oembed_metadata(vid, failure):
         raise failure from None
 
 def metadata(vid, allow_partial=False):
+    global BLOCK_UNTIL, BLOCK_ERROR
     now = time.monotonic()
     with CACHE_LOCK:
         item = CACHE.get(vid)
         if item and item[0] > now and (allow_partial or item[1]["metadata_source"] == "extractor"):
             return item[1]
     try:
+        if BLOCK_ERROR and now < BLOCK_UNTIL:
+            raise BLOCK_ERROR
         result = extract_metadata(vid)
+        BLOCK_UNTIL, BLOCK_ERROR = 0.0, None
     except ApiError as e:
+        if e.code in ("YOUTUBE_BOT_CHECK", "YOUTUBE_RATE_LIMIT") and now >= BLOCK_UNTIL:
+            BLOCK_UNTIL, BLOCK_ERROR = now + 120, e
         if not allow_partial:
             raise
         result = oembed_metadata(vid, e)
@@ -203,11 +213,74 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(200, {"ok": True, "revision": REVISION})
         else:
             self.reply(404, {"error": {"code": "NOT_FOUND", "message": "Not found."}})
+    def send_mp3(self, dest, title):
+        size = dest.stat().st_size
+        if not 0 < size <= MAX_BYTES:
+            raise ApiError(502, "OUTPUT_LIMIT", "Invalid output size.")
+        title = re.sub(r'[^\w .()-]', "_", title).strip(" .")[:100] or "audio"
+        self.headers_common(200, "audio/mpeg", size)
+        self.send_header("Content-Disposition", "attachment; filename*=UTF-8''" + quote(title+".mp3", safe=""))
+        self.end_headers()
+        with dest.open("rb") as f:
+            shutil.copyfileobj(f, self.wfile, 65536)
+
+    def convert_file(self):
+        if self.headers.get("Transfer-Encoding") or self.headers.get_content_type() != "application/octet-stream":
+            raise ApiError(415, "INVALID_CONTENT_TYPE", "Use a binary application/octet-stream body.")
+        if self.headers.get("X-Authorized") != "true":
+            raise ApiError(400, "INVALID_OPTIONS", "Confirm authorization with X-Authorized: true.")
+        try:
+            q = int(self.headers.get("X-Audio-Quality", ""))
+            n = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            raise ApiError(400, "INVALID_OPTIONS", "Valid bitrate and body size required.") from None
+        if q not in QUALITIES:
+            raise ApiError(400, "INVALID_OPTIONS", "Unsupported MP3 bitrate.")
+        if not 0 < n <= MAX_BYTES:
+            raise ApiError(413, "SOURCE_LIMIT", "Upload must be between 1 byte and 100 MB.")
+        with tempfile.TemporaryDirectory(prefix="orto-upload-") as td:
+            src = Path(td) / "input"
+            dest = Path(td) / "result.mp3"
+            with src.open("wb") as f:
+                remaining = n
+                deadline = time.monotonic() + 120
+                while remaining:
+                    if time.monotonic() > deadline:
+                        raise ApiError(408, "UPLOAD_TIMEOUT", "Upload timed out.")
+                    chunk = self.rfile.read(min(remaining, 65536))
+                    if not chunk:
+                        raise ApiError(400, "INCOMPLETE_UPLOAD", "Incomplete request body.")
+                    f.write(chunk)
+                    remaining -= len(chunk)
+            # Only local file input and known media demuxers. Never fetch URLs from uploaded content.
+            common = ["-v", "error", "-protocol_whitelist", "file", "-format_whitelist", MEDIA_FORMATS]
+            try:
+                raw = run(["ffprobe", *common, "-show_entries", "format=duration:stream=codec_type",
+                           "-of", "json", str(src)], 20, "Media inspection", td)
+                info = json.loads(raw)
+                duration = float(info["format"]["duration"])
+                if not math.isfinite(duration) or duration <= 0 or not any(x.get("codec_type") == "audio" for x in info.get("streams", [])):
+                    raise ValueError()
+            except (ApiError, ValueError, TypeError, KeyError):
+                raise ApiError(422, "INVALID_MEDIA", "Unsupported media, missing audio, or unknown duration.") from None
+            if duration > MAX_DURATION:
+                raise ApiError(422, "DURATION_LIMIT", "Media exceeds 20 minutes.")
+            run(["ffmpeg", "-nostdin", "-y", *common, "-threads", "1", "-i", str(src),
+                 "-map", "0:a:0", "-vn", "-t", str(MAX_DURATION), "-c:a", "libmp3lame",
+                 "-b:a", str(q)+"k", "-threads", "1", str(dest)], 180, "Audio conversion", td)
+            self.send_mp3(dest, "audio")
+
     def do_POST(self):
         locked = False
         try:
             if not authorize(self.headers.get("X-API-Key", "")):
                 raise ApiError(401, "UNAUTHORIZED", "Valid API key required.")
+            if self.path == "/v1/convert-file":
+                rate_check()
+                locked = WORK.acquire(blocking=False)
+                if not locked:
+                    raise ApiError(429, "BUSY", "Server is busy. Retry later.")
+                return self.convert_file()
             if self.path not in ("/v1/metadata", "/v1/convert"):
                 raise ApiError(404, "NOT_FOUND", "Not found.")
             if self.headers.get("Transfer-Encoding") or self.headers.get_content_type() != "application/json":
@@ -247,15 +320,7 @@ class Handler(BaseHTTPRequestHandler):
                 run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(paths[0]),
                      "-vn", "-t", str(MAX_DURATION), "-c:a", "libmp3lame", "-b:a", str(q)+"k",
                      "-threads", "1", str(dest)], 180, "Audio conversion", td)
-                size = dest.stat().st_size
-                if not 0 < size <= MAX_BYTES:
-                    raise ApiError(502, "OUTPUT_LIMIT", "Invalid output size.")
-                title = re.sub(r'[^\w .()-]', "_", info["title"]).strip(" .")[:100] or vid
-                self.headers_common(200, "audio/mpeg", size)
-                self.send_header("Content-Disposition", "attachment; filename*=UTF-8''" + quote(title+".mp3", safe=""))
-                self.end_headers()
-                with dest.open("rb") as f:
-                    shutil.copyfileobj(f, self.wfile, 65536)
+                self.send_mp3(dest, info["title"] or vid)
         except (BrokenPipeError, ConnectionResetError, socket.timeout):
             pass
         except ApiError as e:
@@ -289,7 +354,7 @@ class Server(ThreadingHTTPServer):
 if __name__ == "__main__":
     if len(KEY) < 32 or len(KEY) > 256:
         sys.exit("API_KEY must be set to a strong secret of 32–256 bytes.")
-    for tool in ("ffmpeg", "node"):
+    for tool in ("ffmpeg", "ffprobe", "node"):
         if not shutil.which(tool):
             sys.exit("Required executable missing: "+tool)
     try:
